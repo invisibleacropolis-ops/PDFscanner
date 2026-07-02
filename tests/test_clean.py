@@ -21,6 +21,25 @@ def test_cleanup_levels_preserve_shape_and_orientation():
         assert cleaned.shape[0] > cleaned.shape[1]
 
 
+def test_slider_denoise_is_authoritative_under_cleanup():
+    # With a cleanup level selected, the denoise slider must still control the
+    # output. The old presets floored denoise up to a minimum, so denoise_h=0
+    # and denoise_h=10 produced identical images under Standard cleanup.
+    image = _document_image()
+    no_denoise = apply_cleanup(image, PipelineConfig(cleanup_level=CleanupLevel.STANDARD, denoise_h=0.0))
+    heavy_denoise = apply_cleanup(image, PipelineConfig(cleanup_level=CleanupLevel.STANDARD, denoise_h=10.0))
+    assert not np.array_equal(no_denoise, heavy_denoise)
+
+
+def test_light_cleanup_differs_from_off():
+    # Light must remain a distinct step from Off even though enhancement values
+    # now come straight from the sliders.
+    image = _document_image()
+    off = apply_cleanup(image, PipelineConfig(cleanup_level=CleanupLevel.OFF))
+    light = apply_cleanup(image, PipelineConfig(cleanup_level=CleanupLevel.LIGHT))
+    assert not np.array_equal(off, light)
+
+
 def test_faithful_cleanup_remains_non_binary():
     image = _document_image()
     config = PipelineConfig(cleanup_level=CleanupLevel.AGGRESSIVE)
@@ -42,6 +61,30 @@ def test_black_white_cleanup_returns_binary():
 
     assert result.final_image.ndim == 2
     assert set(np.unique(result.final_image)).issubset({0, 255})
+
+
+def test_despeckle_removes_small_blobs_keeps_large():
+    from pipeline.clean import despeckle
+
+    img = np.full((100, 100), 255, dtype=np.uint8)
+    img[10:12, 10:12] = 0      # 4 px2 speckle -> removed
+    img[40:52, 40:52] = 0      # 144 px2 diacritic-sized dot -> kept
+    out = despeckle(img, 8)
+    assert np.all(out[10:12, 10:12] == 255)
+    assert np.all(out[40:52, 40:52] == 0)
+
+
+def test_despeckle_zero_is_noop():
+    from pipeline.clean import despeckle
+
+    img = np.full((50, 50), 255, dtype=np.uint8)
+    img[10:11, 10:11] = 0
+    out = despeckle(img, 0)
+    assert np.array_equal(out, img)
+
+
+def test_config_has_despeckle_default_off():
+    assert PipelineConfig.defaults().despeckle_size == 0
 
 
 def test_sauvola_threshold_returns_binary_output():

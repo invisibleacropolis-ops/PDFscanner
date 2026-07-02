@@ -7,20 +7,24 @@ from pipeline.enhance import apply_clahe, denoise, sharpen
 from pipeline.preprocess import to_grayscale
 
 
-def apply_cleanup(image: np.ndarray, config: PipelineConfig) -> np.ndarray:
-    level = config.cleanup_level
-    if level == CleanupLevel.OFF:
-        return _basic_enhance(image, config)
-    if level == CleanupLevel.LIGHT:
-        return _basic_enhance(image, _with_cleanup_defaults(config, denoise_h=8, clahe_clip=2.2, sharpen=0.8))
-    if level == CleanupLevel.STANDARD:
-        img = _normalize_background(image, strength=max(config.background_strength, 0.45))
-        return _basic_enhance(img, _with_cleanup_defaults(config, denoise_h=10, clahe_clip=2.6, sharpen=1.1))
+# How strongly each cleanup level flattens uneven background illumination.
+# This is the structural part of "Clean Images" that has no dedicated slider,
+# so the chosen level governs it. Denoise / CLAHE / sharpen always come from the
+# sliders (config) so the user stays in control of enhancement.
+_BACKGROUND_FLOOR = {
+    CleanupLevel.OFF: 0.0,
+    CleanupLevel.LIGHT: 0.2,
+    CleanupLevel.STANDARD: 0.45,
+    CleanupLevel.AGGRESSIVE: 0.75,
+}
 
-    img = _normalize_background(image, strength=max(config.background_strength, 0.75))
-    aggressive = _with_cleanup_defaults(config, denoise_h=14, clahe_clip=3.2, sharpen=1.35)
-    img = denoise(img, aggressive)
-    return _basic_enhance(img, aggressive, skip_denoise=True)
+
+def apply_cleanup(image: np.ndarray, config: PipelineConfig) -> np.ndarray:
+    strength = max(config.background_strength, _BACKGROUND_FLOOR.get(config.cleanup_level, 0.0))
+    img = image
+    if strength > 0:
+        img = _normalize_background(img, strength=strength)
+    return _basic_enhance(img, config)
 
 
 def apply_threshold(image: np.ndarray, config: PipelineConfig) -> np.ndarray:
@@ -47,10 +51,8 @@ def apply_threshold(image: np.ndarray, config: PipelineConfig) -> np.ndarray:
     return binary
 
 
-def _basic_enhance(image: np.ndarray, config: PipelineConfig, skip_denoise: bool = False) -> np.ndarray:
-    img = image.copy()
-    if not skip_denoise:
-        img = denoise(img, config)
+def _basic_enhance(image: np.ndarray, config: PipelineConfig) -> np.ndarray:
+    img = denoise(image, config)
     if img.ndim == 3:
         lab = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
         l_chan, a_chan, b_chan = cv2.split(lab)
@@ -82,31 +84,23 @@ def _morphology_clean(binary: np.ndarray, strength: int) -> np.ndarray:
     return cv2.morphologyEx(cleaned, cv2.MORPH_CLOSE, kernel)
 
 
-def _with_cleanup_defaults(
-    config: PipelineConfig,
-    denoise_h: float,
-    clahe_clip: float,
-    sharpen: float,
-) -> PipelineConfig:
-    return PipelineConfig(
-        mode=config.mode,
-        target_size=config.target_size,
-        margin_tolerance=config.margin_tolerance,
-        deskew_angle=config.deskew_angle,
-        max_auto_deskew_angle=config.max_auto_deskew_angle,
-        denoise_h=max(config.denoise_h, denoise_h),
-        clahe_clip=max(config.clahe_clip, clahe_clip),
-        clahe_tile=config.clahe_tile,
-        sharpen_amount=max(config.sharpen_amount, sharpen),
-        threshold_block=config.threshold_block,
-        threshold_c=config.threshold_c,
-        cleanup_level=config.cleanup_level,
-        threshold_method=config.threshold_method,
-        background_strength=config.background_strength,
-        morphology_strength=config.morphology_strength,
-        sauvola_window=config.sauvola_window,
-        sauvola_k=config.sauvola_k,
-    )
+def despeckle(binary: np.ndarray, max_area: int) -> np.ndarray:
+    """Erase black connected components with area <= max_area px^2.
+
+    Sizes are in pixels at the image's own resolution; callers working on
+    downscaled images must scale max_area by the area ratio.
+    """
+    if max_area <= 0:
+        return binary
+    inverted = cv2.bitwise_not(binary)  # ink becomes foreground for CC analysis
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(inverted, connectivity=8)
+    if n <= 1:
+        return binary
+    remove = np.zeros(n, dtype=bool)
+    remove[1:] = stats[1:, cv2.CC_STAT_AREA] <= max_area
+    out = binary.copy()
+    out[remove[labels]] = 255
+    return out
 
 
 def _odd_at_least(value: int, minimum: int) -> int:
