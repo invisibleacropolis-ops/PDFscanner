@@ -62,3 +62,37 @@ def test_uneven_background_recommends_standard_or_stronger_cleanup():
     recommendation = analyze_sample_images([gradient])
 
     assert recommendation.cleanup_level in {CleanupLevel.STANDARD, CleanupLevel.AGGRESSIVE}
+
+
+def _synthetic_page(speckles: int = 0) -> tuple:
+    """Gray page (230 bg / 30 text) and its clean binary; optionally speckled."""
+    rng = np.random.default_rng(42)
+    gray = np.full((400, 300), 230, dtype=np.uint8)
+    for row in range(60, 360, 40):
+        gray[row:row + 12, 40:260] = 30          # text lines
+    binary = np.where(gray > 128, 255, 0).astype(np.uint8)
+    if speckles:
+        ys = rng.integers(0, 400, speckles)
+        xs = rng.integers(0, 300, speckles)
+        binary[ys, xs] = 0
+    return gray, binary
+
+
+def test_score_prefers_clean_over_speckled():
+    from pipeline.analyze import score_bw_cleanliness
+
+    gray, clean = _synthetic_page()
+    _, speckled = _synthetic_page(speckles=300)
+    s_clean = score_bw_cleanliness(clean, gray)
+    s_speckled = score_bw_cleanliness(speckled, gray)
+    assert s_clean.passed_gate and s_speckled.passed_gate
+    assert s_clean.total > s_speckled.total
+
+
+def test_score_rejects_ink_loss():
+    from pipeline.analyze import score_bw_cleanliness
+
+    gray, _ = _synthetic_page()
+    all_white = np.full_like(gray, 255)
+    s = score_bw_cleanliness(all_white, gray)
+    assert not s.passed_gate

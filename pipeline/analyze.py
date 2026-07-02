@@ -13,6 +13,55 @@ from pipeline.render import page_count, render_page
 from pipeline.preprocess import to_grayscale
 
 
+INK_RECALL_GATE = 0.85       # candidates must keep >= 85% of reference ink
+SPECKLE_SATURATION = 400.0   # tiny blobs per megapixel that maps to penalty 1.0
+SPECKLE_MAX_AREA = 6         # px^2: blobs this small count as speckle
+
+
+@dataclass(frozen=True)
+class BWScore:
+    ink_recall: float
+    cleanliness: float
+    speckle_penalty: float
+    passed_gate: bool
+    total: float
+
+
+def score_bw_cleanliness(binary: np.ndarray, reference_gray: np.ndarray) -> BWScore:
+    """Score a binarized page against the enhanced grayscale it came from.
+
+    Reference ink is a conservative Otsu split of the grayscale. The ink-recall
+    gate stops trivially-white or stroke-destroying outputs from winning.
+    """
+    _, ref = cv2.threshold(reference_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    ref_ink = ref == 0
+    ink_total = int(np.count_nonzero(ref_ink))
+    if ink_total == 0:
+        recall = 1.0  # blank reference: nothing to preserve
+    else:
+        recall = float(np.count_nonzero((binary == 0) & ref_ink)) / ink_total
+
+    bg_total = int(np.count_nonzero(~ref_ink))
+    if bg_total == 0:
+        cleanliness = 1.0
+    else:
+        cleanliness = float(np.count_nonzero((binary == 255) & ~ref_ink)) / bg_total
+
+    inverted = cv2.bitwise_not(binary)
+    n, _, stats, _ = cv2.connectedComponentsWithStats(inverted, connectivity=8)
+    tiny = int(np.count_nonzero(stats[1:, cv2.CC_STAT_AREA] < SPECKLE_MAX_AREA)) if n > 1 else 0
+    speckle_density = tiny / (binary.size / 1e6)
+    speckle_penalty = min(1.0, speckle_density / SPECKLE_SATURATION)
+
+    return BWScore(
+        ink_recall=recall,
+        cleanliness=cleanliness,
+        speckle_penalty=speckle_penalty,
+        passed_gate=recall >= INK_RECALL_GATE,
+        total=cleanliness - 0.5 * speckle_penalty,
+    )
+
+
 @dataclass(frozen=True)
 class AnalysisRecommendation:
     recommended_config: PipelineConfig
