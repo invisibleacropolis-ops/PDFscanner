@@ -48,6 +48,10 @@ def apply_threshold(image: np.ndarray, config: PipelineConfig) -> np.ndarray:
         strength = max(strength, 2)
     if strength > 0:
         binary = _morphology_clean(binary, strength)
+    if config.despeckle_size > 0:
+        binary = despeckle(binary, config.despeckle_size)
+    if config.remove_borders:
+        binary = remove_border_artifacts(binary)
     return binary
 
 

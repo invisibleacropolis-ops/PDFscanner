@@ -115,6 +115,25 @@ def test_config_has_remove_borders_default_off():
     assert PipelineConfig.defaults().remove_borders is False
 
 
+def test_apply_threshold_invokes_despeckle_and_border_removal(monkeypatch):
+    import pipeline.clean as clean_mod
+
+    calls = []
+    monkeypatch.setattr(clean_mod, "despeckle",
+                        lambda b, a: (calls.append(("despeckle", a)), b)[1])
+    monkeypatch.setattr(clean_mod, "remove_border_artifacts",
+                        lambda b: (calls.append(("borders",)), b)[1])
+    gray = cv2.cvtColor(_document_image(), cv2.COLOR_BGR2GRAY)
+    config = PipelineConfig(
+        mode=ProcessingMode.BLACK_WHITE_TEXT,
+        despeckle_size=8,
+        remove_borders=True,
+    )
+    apply_threshold(gray, config)
+    assert ("despeckle", 8) in calls
+    assert ("borders",) in calls
+
+
 def test_sauvola_threshold_returns_binary_output():
     image = cv2.cvtColor(_document_image(), cv2.COLOR_BGR2GRAY)
     config = PipelineConfig(
