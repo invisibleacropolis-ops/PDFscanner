@@ -312,6 +312,41 @@ def test_apply_recommendation_sets_new_cleanup_controls(tmp_path):
     app.processEvents()
 
 
+def test_analysis_worker_routes_bw_mode_to_autotune(tmp_path, monkeypatch):
+    app = QApplication.instance() or QApplication(sys.argv)
+    from config import PipelineConfig, ProcessingMode
+    from pipeline.analyze import AnalysisRecommendation
+    import worker as worker_mod
+
+    canned = AnalysisRecommendation(
+        recommended_config=PipelineConfig(despeckle_size=12, remove_borders=True),
+        cleanup_level=PipelineConfig().cleanup_level,
+        sampled_pages=[0],
+        metrics={},
+        rationale="autotuned",
+    )
+    called = {}
+
+    def fake_autotune(images, sampled_pages=None, progress_cb=None, should_stop=None):
+        called["autotune"] = True
+        return canned
+
+    monkeypatch.setattr(worker_mod, "autotune_black_white", fake_autotune)
+
+    pdf = os.path.abspath(os.path.join("tests", "fixtures", "test_doc.pdf"))
+    w = worker_mod.AnalysisWorker(pdf, mode=ProcessingMode.BLACK_WHITE_TEXT)
+    results = []
+    w.finished.connect(lambda rec: results.append(rec))
+    spy = QSignalSpy(w.finished)
+    w.start()
+    assert spy.wait(120000)
+    app.processEvents()
+
+    assert called.get("autotune")
+    assert results and results[0].rationale == "autotuned"
+    w.wait()
+
+
 def test_cleanup_settings_persist(tmp_path):
     app = QApplication.instance() or QApplication(sys.argv)
     settings_path = tmp_path / "settings.ini"

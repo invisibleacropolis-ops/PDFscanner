@@ -476,7 +476,10 @@ class MainWindow(QMainWindow):
     def start_analysis(self):
         if not self.pdf_path:
             return
-        self.analysis_worker = AnalysisWorker(self.pdf_path)
+        self.analysis_worker = AnalysisWorker(
+            self.pdf_path,
+            mode=ProcessingMode.from_label(self.mode_combo.currentText()),
+        )
         self.analysis_worker.progress.connect(self.on_analysis_progress)
         self.analysis_worker.finished.connect(self.show_recommendation)
         self.analysis_worker.canceled.connect(self.on_analysis_canceled)
@@ -490,7 +493,7 @@ class MainWindow(QMainWindow):
         self.analysis_worker.start()
 
     def on_analysis_progress(self, current: int, total: int):
-        self.status_label.setText(f"Analyzing page {current} of {total}")
+        self.status_label.setText(f"Analyzing... step {current} of {total}")
 
     def show_recommendation(self, recommendation: AnalysisRecommendation):
         self.pending_recommendation = recommendation
@@ -503,6 +506,8 @@ class MainWindow(QMainWindow):
             f"Clean: {recommendation.cleanup_level.label}\n"
             f"Denoise {cfg.denoise_h:g}, CLAHE {cfg.clahe_clip:g}, "
             f"Sharpen {cfg.sharpen_amount:g}\n"
+            f"Despeckle {cfg.despeckle_size}, Borders "
+            f"{'on' if cfg.remove_borders else 'off'}\n"
             f"{recommendation.rationale}"
         )
         self.recommendation_panel.show()
