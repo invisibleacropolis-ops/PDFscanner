@@ -96,3 +96,53 @@ def test_score_rejects_ink_loss():
     all_white = np.full_like(gray, 255)
     s = score_bw_cleanliness(all_white, gray)
     assert not s.passed_gate
+
+
+def _noisy_document() -> np.ndarray:
+    """BGR page with text, salt-and-pepper noise, and uneven background."""
+    rng = np.random.default_rng(7)
+    gray = np.full((800, 600), 215, dtype=np.uint8)
+    gradient = np.linspace(0, 30, 600, dtype=np.uint8)[None, :]
+    gray = cv2.subtract(gray, cv2.resize(gradient, (600, 800)).astype(np.uint8))
+    for row in range(80, 720, 50):
+        gray[row:row + 14, 60:540] = 35
+    ys = rng.integers(0, 800, 600)
+    xs = rng.integers(0, 600, 600)
+    gray[ys, xs] = 20  # salt-and-pepper ink-colored noise
+    return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+
+def test_autotune_recommends_despeckle_for_noisy_page():
+    from pipeline.analyze import autotune_black_white
+
+    rec = autotune_black_white([_noisy_document()], sampled_pages=[0])
+    assert rec is not None
+    assert rec.recommended_config.despeckle_size > 0
+    assert "configurations" in rec.rationale
+
+
+def test_autotune_is_deterministic():
+    from pipeline.analyze import autotune_black_white
+
+    img = _noisy_document()
+    a = autotune_black_white([img], sampled_pages=[0])
+    b = autotune_black_white([img], sampled_pages=[0])
+    assert a.recommended_config == b.recommended_config
+
+
+def test_autotune_honors_cancellation():
+    from pipeline.analyze import autotune_black_white
+
+    rec = autotune_black_white([_noisy_document()], sampled_pages=[0],
+                               should_stop=lambda: True)
+    assert rec is None
+
+
+def test_autotune_reports_progress():
+    from pipeline.analyze import autotune_black_white
+
+    seen = []
+    autotune_black_white([_noisy_document()], sampled_pages=[0],
+                         progress_cb=lambda cur, tot: seen.append((cur, tot)))
+    assert seen
+    assert seen[-1][0] == seen[-1][1]
