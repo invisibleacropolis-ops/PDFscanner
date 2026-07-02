@@ -103,6 +103,30 @@ def despeckle(binary: np.ndarray, max_area: int) -> np.ndarray:
     return out
 
 
+def remove_border_artifacts(binary: np.ndarray) -> np.ndarray:
+    """Clear large black components that touch the image edge.
+
+    Targets scan shadows and dark photo surroundings. The 0.5%-of-page area
+    floor spares ordinary glyphs that happen to touch a tight crop.
+    """
+    h, w = binary.shape[:2]
+    inverted = cv2.bitwise_not(binary)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(inverted, connectivity=8)
+    if n <= 1:
+        return binary
+    border_ids = np.unique(np.concatenate(
+        [labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]]
+    ))
+    min_area = 0.005 * h * w
+    remove = np.zeros(n, dtype=bool)
+    for i in border_ids:
+        if i != 0 and stats[i, cv2.CC_STAT_AREA] > min_area:
+            remove[i] = True
+    out = binary.copy()
+    out[remove[labels]] = 255
+    return out
+
+
 def _odd_at_least(value: int, minimum: int) -> int:
     value = max(minimum, int(value))
     if value % 2 == 0:

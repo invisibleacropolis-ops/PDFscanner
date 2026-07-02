@@ -87,6 +87,34 @@ def test_config_has_despeckle_default_off():
     assert PipelineConfig.defaults().despeckle_size == 0
 
 
+def test_remove_border_artifacts_clears_frame_keeps_interior_text():
+    from pipeline.clean import remove_border_artifacts
+
+    img = np.full((200, 200), 255, dtype=np.uint8)
+    img[:8, :] = 0
+    img[-8:, :] = 0
+    img[:, :8] = 0
+    img[:, -8:] = 0            # dark frame, area far above 0.5% of page
+    img[100:110, 100:130] = 0  # interior text block
+    out = remove_border_artifacts(img)
+    assert np.all(out[:8, :] == 255)
+    assert np.all(out[:, -8:] == 255)
+    assert np.all(out[100:110, 100:130] == 0)
+
+
+def test_remove_border_artifacts_keeps_small_edge_touching_glyph():
+    from pipeline.clean import remove_border_artifacts
+
+    img = np.full((200, 200), 255, dtype=np.uint8)
+    img[0:6, 90:96] = 0  # 36 px2 glyph touching top edge, well under 0.5% (=200 px2)
+    out = remove_border_artifacts(img)
+    assert np.all(out[0:6, 90:96] == 0)
+
+
+def test_config_has_remove_borders_default_off():
+    assert PipelineConfig.defaults().remove_borders is False
+
+
 def test_sauvola_threshold_returns_binary_output():
     image = cv2.cvtColor(_document_image(), cv2.COLOR_BGR2GRAY)
     config = PipelineConfig(
