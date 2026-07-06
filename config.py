@@ -44,6 +44,24 @@ class CleanupLevel(str, Enum):
         return cls.OFF
 
 
+class DenoiseSpeed(str, Enum):
+    QUALITY = "quality"
+    FAST = "fast"
+
+    @property
+    def label(self) -> str:
+        return "Fast" if self == DenoiseSpeed.FAST else "Quality"
+
+    @property
+    def search_window(self) -> int:
+        # NL-means search window. Smaller = faster, slightly less denoising.
+        return 13 if self == DenoiseSpeed.FAST else 21
+
+    @classmethod
+    def from_label(cls, label: str) -> "DenoiseSpeed":
+        return cls.FAST if label.strip().lower() == "fast" else cls.QUALITY
+
+
 class ThresholdMethod(str, Enum):
     ADAPTIVE_GAUSSIAN = "adaptive_gaussian"
     SAUVOLA = "sauvola"
@@ -80,6 +98,9 @@ class PipelineConfig:
     morphology_strength: int = 0
     sauvola_window: int = 25
     sauvola_k: float = 0.2
+    denoise_speed: DenoiseSpeed = DenoiseSpeed.QUALITY
+    despeckle_size: int = 0      # max area (px^2) of black blobs to erase after threshold; 0 = off
+    remove_borders: bool = False # clear large black regions touching the page edge
 
     @classmethod
     def defaults(cls, mode: ProcessingMode = ProcessingMode.FAITHFUL_ENHANCED):

@@ -29,18 +29,19 @@ from config import (
     APP_TITLE,
     DEFAULT_OUTPUT_DIR,
     CleanupLevel,
+    DenoiseSpeed,
     ExportOptions,
     PipelineConfig,
     ProcessingMode,
     ThresholdMethod,
 )
-from export.manager import ExportSummary, export_results
+from export.manager import ExportSummary
+from export.markdown_writer import MarkdownExportOptions, MarkdownExportSummary
 from gui.widgets.image_viewer import ImageViewer
 from gui.widgets.param_slider import ParamSlider
 from pipeline.analyze import AnalysisRecommendation
-from pipeline.engine import PipelineEngine
 from pipeline.render import page_count, render_page
-from worker import AnalysisWorker, ScanWorker
+from worker import AnalysisWorker, MarkdownConvertWorker, PreviewWorker, ScanWorker
 
 
 class MainWindow(QMainWindow):
@@ -53,11 +54,17 @@ class MainWindow(QMainWindow):
         self.settings = self._create_settings(settings_path)
         self.pdf_path: str | None = None
         self.total_pages = 0
-        self.results = {}
+        self.results = {}            # heavy: PipelineResult incl. final_image (bounded LRU)
+        self._page_reports = {}      # light: ClarityReport per page (kept for every page)
         self.rendered_pages = {}
+        self._preview_cache_limit = 12   # rendered originals kept in memory
+        self._results_cache_limit = 24   # processed page images kept in memory
         self.worker: ScanWorker | None = None
         self.analysis_worker: AnalysisWorker | None = None
+        self.markdown_worker: MarkdownConvertWorker | None = None
+        self.preview_worker: PreviewWorker | None = None
         self.last_export_summary: ExportSummary | None = None
+        self.last_markdown_summary: MarkdownExportSummary | None = None
         self.pending_recommendation: AnalysisRecommendation | None = None
         self._loading_settings = False
 
@@ -81,12 +88,14 @@ class MainWindow(QMainWindow):
 
         top = QHBoxLayout()
         self.open_btn = QPushButton("Open PDF...")
+        self.convert_btn = QPushButton("Convert")
         self.file_label = QLabel("No PDF loaded")
         self.file_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.output_dir_edit = QLineEdit()
         self.output_dir_edit.setPlaceholderText("Choose output folder")
         self.output_dir_btn = QPushButton("Output...")
         top.addWidget(self.open_btn)
+        top.addWidget(self.convert_btn)
         top.addWidget(self.file_label, 2)
         top.addWidget(QLabel("Output"))
         top.addWidget(self.output_dir_edit, 2)
@@ -147,23 +156,60 @@ class MainWindow(QMainWindow):
         self.cleanup_combo.addItems([level.label for level in CleanupLevel])
         self.threshold_method_combo = QComboBox()
         self.threshold_method_combo.addItems([method.label for method in ThresholdMethod])
+        self.speed_combo = QComboBox()
+        self.speed_combo.addItems([DenoiseSpeed.QUALITY.label, DenoiseSpeed.FAST.label])
+        self.speed_combo.setToolTip(
+            "Denoising speed/quality trade-off. Quality removes the most noise "
+            "(slower). Fast uses a smaller search window — noticeably faster, "
+            "with slightly less noise removal. Affects the dominant pipeline cost."
+        )
+        self.borders_check = QCheckBox("Clear borders")
+        self.borders_check.setToolTip(
+            "Removes large dark areas touching the page edge — scan shadows "
+            "and photo surroundings. Leaves normal text alone. "
+            "Black/White mode only."
+        )
         form.addRow("Clean Images", self.cleanup_combo)
         form.addRow("Threshold", self.threshold_method_combo)
+        form.addRow("Speed", self.speed_combo)
+        form.addRow("Borders", self.borders_check)
         form.addRow("JPG", self.jpg_check)
         form.addRow("TIFF", self.tiff_check)
         form.addRow("JPEG quality", self.quality_spin)
         right_layout.addLayout(form)
 
         self.sliders = {}
-        for key, label, mn, mx, df, st in [
-            ("denoise", "Denoise", 0, 30, 10, 0.5),
-            ("clahe_clip", "CLAHE Clip", 0.5, 10, 2.0, 0.1),
-            ("clahe_tile", "CLAHE Tile", 4, 32, 8, 2),
-            ("sharpen", "Sharpen", 0, 5, 1.0, 0.1),
-            ("thresh_block", "Thresh Block", 3, 51, 15, 2),
-            ("thresh_c", "Thresh C", 0, 20, 5, 1),
+        for key, label, mn, mx, df, st, tip in [
+            ("denoise", "Denoise", 0, 30, 10, 0.5,
+             "Removes graininess and speckle (Non-Local Means denoising). "
+             "Higher values give a smoother image but can blur fine detail; "
+             "0 turns denoising off. Typical: 6–12."),
+            ("clahe_clip", "CLAHE Clip", 0.5, 10, 2.0, 0.1,
+             "CLAHE = Contrast-Limited Adaptive Histogram Equalization. "
+             "This is the contrast-boost limit: higher sharpens local contrast "
+             "but also amplifies noise. Typical: 2–3."),
+            ("clahe_tile", "CLAHE Tile", 4, 32, 8, 2,
+             "Size of the CLAHE grid (tiles per axis). Larger tiles adapt "
+             "contrast more locally; smaller values behave more globally. "
+             "Typical: 8."),
+            ("sharpen", "Sharpen", 0, 5, 1.0, 0.1,
+             "Unsharp-mask strength. Higher makes edges crisper but can add "
+             "halos or ringing around text; 0 turns sharpening off. "
+             "Typical: 0.8–1.5."),
+            ("thresh_block", "Thresh Block", 3, 51, 15, 2,
+             "Black/White mode only. Neighborhood size (in pixels, forced odd) "
+             "used by adaptive thresholding. Larger smooths over wider regions; "
+             "smaller keeps more local detail. Typical: 15–25."),
+            ("thresh_c", "Thresh C", 0, 20, 5, 1,
+             "Black/White mode only. Constant subtracted from the local "
+             "threshold. Higher yields thinner/lighter strokes (less black); "
+             "lower yields bolder strokes. Typical: 5–10."),
+            ("despeckle", "Despeckle", 0, 40, 0, 2,
+             "Removes small isolated black specks after black/white conversion "
+             "(by blob size in pixels). Higher removes bigger specks but can "
+             "eat dots and diacritics; 0 turns it off. Black/White mode only."),
         ]:
-            slider = ParamSlider(label, mn, mx, df, st)
+            slider = ParamSlider(label, mn, mx, df, st, tooltip=tip)
             self.sliders[key] = slider
             right_layout.addWidget(slider)
 
@@ -217,6 +263,7 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self):
         self.open_btn.clicked.connect(self.open_pdf_dialog)
+        self.convert_btn.clicked.connect(self.start_markdown_conversion)
         self.output_dir_btn.clicked.connect(self.choose_output_dir)
         self.page_list.currentRowChanged.connect(self.on_page_selected)
         self.preview_mode_combo.currentTextChanged.connect(lambda _: self.refresh_preview())
@@ -232,11 +279,15 @@ class MainWindow(QMainWindow):
         self.preview_recommendation_btn.clicked.connect(self.preview_recommendation)
         self.open_output_btn.clicked.connect(self.open_output_folder)
 
+        # Controls that change the processed image: flag the preview as stale.
         for slider in self.sliders.values():
-            slider.value_changed.connect(lambda _value: self._mark_settings_changed())
-        self.mode_combo.currentTextChanged.connect(lambda _: self._mark_settings_changed())
-        self.cleanup_combo.currentTextChanged.connect(lambda _: self._mark_settings_changed())
-        self.threshold_method_combo.currentTextChanged.connect(lambda _: self._mark_settings_changed())
+            slider.value_changed.connect(lambda _value: self._on_processing_param_changed())
+        self.mode_combo.currentTextChanged.connect(lambda _: self._on_processing_param_changed())
+        self.cleanup_combo.currentTextChanged.connect(lambda _: self._on_processing_param_changed())
+        self.threshold_method_combo.currentTextChanged.connect(lambda _: self._on_processing_param_changed())
+        self.speed_combo.currentTextChanged.connect(lambda _: self._on_processing_param_changed())
+        self.borders_check.toggled.connect(lambda _: self._on_processing_param_changed())
+        # Controls that only affect export/output: persist without touching the preview.
         self.output_dir_edit.textChanged.connect(lambda _: self._mark_settings_changed())
         self.jpg_check.toggled.connect(lambda _: self._mark_settings_changed())
         self.tiff_check.toggled.connect(lambda _: self._mark_settings_changed())
@@ -259,6 +310,7 @@ class MainWindow(QMainWindow):
         self.pdf_path = path
         self.total_pages = page_count(path)
         self.results = {}
+        self._page_reports = {}
         self.rendered_pages = {}
         self.page_list.clear()
         for idx in range(self.total_pages):
@@ -278,9 +330,15 @@ class MainWindow(QMainWindow):
     def render_page_for_preview(self, page_idx: int):
         if not self.pdf_path:
             return None
-        if page_idx not in self.rendered_pages:
-            self.rendered_pages[page_idx] = render_page(self.pdf_path, page_idx, self.current_config().target_size)
-        return self.rendered_pages[page_idx]
+        cache = self.rendered_pages
+        if page_idx in cache:
+            cache[page_idx] = cache.pop(page_idx)  # mark as most-recently-used
+            return cache[page_idx]
+        image = render_page(self.pdf_path, page_idx, self.current_config().target_size)
+        cache[page_idx] = image
+        while len(cache) > self._preview_cache_limit:
+            del cache[next(iter(cache))]  # evict least-recently-used
+        return image
 
     def on_page_selected(self, row: int):
         if row < 0:
@@ -288,6 +346,11 @@ class MainWindow(QMainWindow):
         self.render_page_for_preview(row)
         self.refresh_preview()
         self.update_page_detail(row)
+        if (self.preview_mode_combo.currentText() == "Processed"
+                and row in self._page_reports and row not in self.results):
+            self.status_label.setText(
+                "Processed image was freed to save memory — click “Reprocess Selected Page” to view it."
+            )
 
     def refresh_preview(self):
         row = self.page_list.currentRow()
@@ -300,15 +363,16 @@ class MainWindow(QMainWindow):
             self.preview_viewer.set_image(self.render_page_for_preview(row))
 
     def update_page_detail(self, row: int):
-        if row in self.results:
-            result = self.results[row]
-            report = result.clarity_report
+        if row in self._page_reports:
+            report = self._page_reports[row]
+            note = "" if row in self.results else "\n(image freed to save memory — Reprocess to view)"
             self.page_detail.setText(
-                f"{result.page_ref}\n"
-                f"Type: {result.page_type}\n"
+                f"page_{row + 1:03d}\n"
+                f"Type: {report.page_type}\n"
                 f"Overall: {report.overall:.1f}\n"
                 f"Blur: {report.blur_score:.1f}\n"
                 f"Contrast: {report.contrast_score:.1f}"
+                f"{note}"
             )
         elif row >= 0:
             self.page_detail.setText(f"Page {row + 1:03d}\nNot processed yet")
@@ -328,10 +392,15 @@ class MainWindow(QMainWindow):
             threshold_method=ThresholdMethod.from_label(self.threshold_method_combo.currentText()),
             background_strength=self._background_strength_for_cleanup(),
             morphology_strength=self._morphology_strength_for_cleanup(),
+            denoise_speed=DenoiseSpeed.from_label(self.speed_combo.currentText()),
+            despeckle_size=int(self.sliders["despeckle"].value()),
+            remove_borders=self.borders_check.isChecked(),
         )
 
     def _background_strength_for_cleanup(self) -> float:
         level = CleanupLevel.from_label(self.cleanup_combo.currentText())
+        if level == CleanupLevel.LIGHT:
+            return 0.2
         if level == CleanupLevel.STANDARD:
             return 0.45
         if level == CleanupLevel.AGGRESSIVE:
@@ -367,11 +436,15 @@ class MainWindow(QMainWindow):
 
         self.save_settings()
         self.results = {}
+        self._page_reports = {}
         self.progress.setValue(0)
         for idx in range(self.page_list.count()):
             self.page_list.item(idx).setText(f"{idx + 1:03d}  Queued")
 
-        self.worker = ScanWorker(self.pdf_path, self.current_config())
+        basename = Path(self.pdf_path).stem
+        self.worker = ScanWorker(
+            self.pdf_path, self.current_config(), self.current_export_options(), basename
+        )
         self.worker.progress.connect(self.on_progress)
         self.worker.page_done.connect(self.on_page_done)
         self.worker.finished.connect(self.on_finished)
@@ -380,10 +453,33 @@ class MainWindow(QMainWindow):
         self._set_processing_state()
         self.worker.start()
 
+    def start_markdown_conversion(self):
+        if not self.pdf_path:
+            return
+        if not self.output_dir_edit.text():
+            self.choose_output_dir()
+            if not self.output_dir_edit.text():
+                return
+
+        self.save_settings()
+        self.progress.setRange(0, 0)
+        self.status_label.setText("Converting PDF to Markdown...")
+        self.markdown_worker = MarkdownConvertWorker(
+            self.pdf_path,
+            MarkdownExportOptions(output_dir=self.output_dir_edit.text(), include_images=True),
+        )
+        self.markdown_worker.finished.connect(self.on_markdown_finished)
+        self.markdown_worker.error.connect(self.on_markdown_error)
+        self._set_conversion_state()
+        self.markdown_worker.start()
+
     def start_analysis(self):
         if not self.pdf_path:
             return
-        self.analysis_worker = AnalysisWorker(self.pdf_path)
+        self.analysis_worker = AnalysisWorker(
+            self.pdf_path,
+            mode=ProcessingMode.from_label(self.mode_combo.currentText()),
+        )
         self.analysis_worker.progress.connect(self.on_analysis_progress)
         self.analysis_worker.finished.connect(self.show_recommendation)
         self.analysis_worker.canceled.connect(self.on_analysis_canceled)
@@ -391,11 +487,13 @@ class MainWindow(QMainWindow):
         self.status_label.setText("Analyzing...")
         self.start_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
+        self.convert_btn.setEnabled(False)
+        self.reprocess_btn.setEnabled(False)
         self.analyze_btn.setEnabled(False)
         self.analysis_worker.start()
 
     def on_analysis_progress(self, current: int, total: int):
-        self.status_label.setText(f"Analyzing page {current} of {total}")
+        self.status_label.setText(f"Analyzing... step {current} of {total}")
 
     def show_recommendation(self, recommendation: AnalysisRecommendation):
         self.pending_recommendation = recommendation
@@ -408,6 +506,8 @@ class MainWindow(QMainWindow):
             f"Clean: {recommendation.cleanup_level.label}\n"
             f"Denoise {cfg.denoise_h:g}, CLAHE {cfg.clahe_clip:g}, "
             f"Sharpen {cfg.sharpen_amount:g}\n"
+            f"Despeckle {cfg.despeckle_size}, Borders "
+            f"{'on' if cfg.remove_borders else 'off'}\n"
             f"{recommendation.rationale}"
         )
         self.recommendation_panel.show()
@@ -428,6 +528,8 @@ class MainWindow(QMainWindow):
         self.sliders["sharpen"].set_value(cfg.sharpen_amount)
         self.sliders["thresh_block"].set_value(cfg.threshold_block)
         self.sliders["thresh_c"].set_value(cfg.threshold_c)
+        self.sliders["despeckle"].set_value(cfg.despeckle_size)
+        self.borders_check.setChecked(cfg.remove_borders)
         self.save_settings()
         self.status_label.setText("Recommendation applied")
 
@@ -435,8 +537,8 @@ class MainWindow(QMainWindow):
         if not self.pending_recommendation:
             return
         self.apply_recommendation()
+        # reprocess runs in the background; the busy/ready handlers own the status.
         self.reprocess_selected_page()
-        self.status_label.setText("Preview updated")
 
     def cancel_processing(self):
         if self.worker and self.worker.isRunning():
@@ -453,6 +555,8 @@ class MainWindow(QMainWindow):
 
     def on_page_done(self, page_idx: int, result):
         self.results[page_idx] = result
+        self._page_reports[page_idx] = result.clarity_report
+        self._evict_results()
         self.page_list.item(page_idx).setText(
             f"{page_idx + 1:03d}  {result.page_type}  {result.clarity_report.overall:.1f}"
         )
@@ -461,43 +565,94 @@ class MainWindow(QMainWindow):
             self.refresh_preview()
             self.update_page_detail(page_idx)
 
-    def on_finished(self, results: dict):
-        self.results = results
+    def _evict_results(self):
+        # Bound the heavy processed-image cache; never evict the page on screen.
+        current = self.page_list.currentRow()
+        while len(self.results) > self._results_cache_limit:
+            for idx in self.results:
+                if idx != current:
+                    del self.results[idx]
+                    break
+            else:
+                break  # only the current page remains
+
+    def on_finished(self, summary: ExportSummary):
+        # Pages were exported incrementally by the worker; self.results was
+        # populated page-by-page via on_page_done.
+        self.last_export_summary = summary
         self._set_idle_state()
         self.progress.setValue(self.progress.maximum())
-        try:
-            basename = Path(self.pdf_path).stem if self.pdf_path else "output"
-            self.last_export_summary = export_results(results, basename, self.current_export_options())
-            self.status_label.setText(f"Exported {len(results)} pages to {self.last_export_summary.output_dir}")
-            self._show_finished_dialog(self.last_export_summary)
-        except Exception as exc:
-            self.on_error(str(exc))
+        self.status_label.setText(f"Exported {len(self.results)} pages to {summary.output_dir}")
+        self._show_finished_dialog(summary)
 
-    def on_canceled(self, results: dict):
-        self.results = results
+    def on_canceled(self, summary: ExportSummary):
+        self.last_export_summary = summary
         self._set_idle_state()
-        self.status_label.setText(f"Canceled after {len(results)} pages")
+        self.status_label.setText(
+            f"Canceled — {len(summary.jpg_paths)} page(s) already saved to {summary.output_dir}"
+        )
 
     def on_error(self, message: str):
         self._set_idle_state()
         self.status_label.setText(f"Error: {message}")
         QMessageBox.critical(self, "Error", message)
 
+    def on_markdown_finished(self, summary: MarkdownExportSummary):
+        self.last_markdown_summary = summary
+        self._restore_progress_range()
+        self._set_idle_state()
+        self.status_label.setText(f"Converted Markdown to {summary.markdown_path}")
+        self._show_markdown_finished_dialog(summary)
+
+    def on_markdown_error(self, message: str):
+        self._restore_progress_range()
+        self.on_error(message)
+
     def reprocess_selected_page(self):
+        if self.preview_worker is not None and self.preview_worker.isRunning():
+            return
         row = self.page_list.currentRow()
         if row < 0 or not self.pdf_path:
             return
         image = self.render_page_for_preview(row)
         if image is None:
             return
-        result = PipelineEngine(self.current_config()).process(image, f"page_{row + 1:03d}")
+        self.preview_worker = PreviewWorker(
+            self.current_config(), image, f"page_{row + 1:03d}", row
+        )
+        self.preview_worker.finished.connect(self.on_preview_ready)
+        self.preview_worker.error.connect(self.on_preview_error)
+        self._set_preview_busy(True, row)
+        self.preview_worker.start()
+
+    def on_preview_ready(self, row: int, result):
+        self._set_preview_busy(False)
         self.results[row] = result
         self.on_page_done(row, result)
+        self.status_label.setText(f"Preview updated for page {row + 1:03d}")
+
+    def on_preview_error(self, message: str):
+        self._set_preview_busy(False)
+        self.on_error(message)
+
+    def _set_preview_busy(self, busy: bool, row: int | None = None):
+        if busy:
+            self.progress.setRange(0, 0)  # indeterminate spinner
+            self.status_label.setText(f"Reprocessing page {row + 1:03d}...")
+            self.reprocess_btn.setEnabled(False)
+            self.preview_recommendation_btn.setEnabled(False)
+            self.analyze_btn.setEnabled(False)
+            self.start_btn.setEnabled(False)
+        else:
+            self._restore_progress_range()
+            self._set_idle_state()
 
     def open_output_folder(self):
         path = None
         if self.last_export_summary:
             path = self.last_export_summary.output_dir
+        elif self.last_markdown_summary:
+            path = self.last_markdown_summary.output_dir
         elif self.output_dir_edit.text():
             path = self.output_dir_edit.text()
         if path:
@@ -513,10 +668,29 @@ class MainWindow(QMainWindow):
         if box.clickedButton() == open_button:
             QDesktopServices.openUrl(QUrl.fromLocalFile(summary.output_dir))
 
+    def _show_markdown_finished_dialog(self, summary: MarkdownExportSummary):
+        box = QMessageBox(self)
+        box.setWindowTitle("Markdown Conversion Complete")
+        box.setText(f"Converted to:\n{summary.markdown_path}")
+        open_button = box.addButton("Open Output Folder", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Ok)
+        box.exec()
+        if box.clickedButton() == open_button:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(summary.output_dir))
+
     def _set_processing_state(self):
         self.start_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
         self.open_btn.setEnabled(False)
+        self.convert_btn.setEnabled(False)
+        self.reprocess_btn.setEnabled(False)
+        self.analyze_btn.setEnabled(False)
+
+    def _set_conversion_state(self):
+        self.start_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(False)
+        self.open_btn.setEnabled(False)
+        self.convert_btn.setEnabled(False)
         self.reprocess_btn.setEnabled(False)
         self.analyze_btn.setEnabled(False)
 
@@ -525,15 +699,40 @@ class MainWindow(QMainWindow):
         self.start_btn.setEnabled(has_pdf)
         self.cancel_btn.setEnabled(False)
         self.open_btn.setEnabled(True)
+        self.convert_btn.setEnabled(has_pdf and bool(self.output_dir_edit.text()))
         self.analyze_btn.setEnabled(has_pdf)
         self.reprocess_btn.setEnabled(has_pdf)
         self.open_output_btn.setEnabled(bool(self.output_dir_edit.text()))
+
+    def _restore_progress_range(self):
+        maximum = self.total_pages if self.total_pages else 1
+        self.progress.setRange(0, maximum)
+        self.progress.setValue(maximum)
 
     def _mark_settings_changed(self):
         if self._loading_settings:
             return
         self.save_settings()
         self._set_idle_state()
+
+    def _on_processing_param_changed(self):
+        if self._loading_settings:
+            return
+        self._mark_settings_changed()
+        self._hint_preview_stale_if_showing_processed()
+
+    def _hint_preview_stale_if_showing_processed(self):
+        # If a processed preview is on screen, tell the user it no longer
+        # reflects the current settings and how to refresh it.
+        if self.preview_worker is not None and self.preview_worker.isRunning():
+            return
+        if self.worker is not None and self.worker.isRunning():
+            return
+        row = self.page_list.currentRow()
+        if self.preview_mode_combo.currentText() == "Processed" and row in self.results:
+            self.status_label.setText(
+                "Settings changed — click “Reprocess Selected Page” to update the preview."
+            )
 
     def load_settings(self):
         self._loading_settings = True
@@ -545,6 +744,8 @@ class MainWindow(QMainWindow):
         self.mode_combo.setCurrentText(str(self.settings.value("mode_label", ProcessingMode.FAITHFUL_ENHANCED.label)))
         self.cleanup_combo.setCurrentText(str(self.settings.value("cleanup_label", CleanupLevel.OFF.label)))
         self.threshold_method_combo.setCurrentText(str(self.settings.value("threshold_method_label", ThresholdMethod.ADAPTIVE_GAUSSIAN.label)))
+        self.speed_combo.setCurrentText(str(self.settings.value("denoise_speed_label", DenoiseSpeed.QUALITY.label)))
+        self.borders_check.setChecked(self._setting_bool("clear_borders", False))
         fit = self._setting_bool("fit_preview", True)
         self.fit_check.setChecked(fit)
         self.preview_viewer.set_fit_to_window(fit)
@@ -558,6 +759,8 @@ class MainWindow(QMainWindow):
         self.settings.setValue("mode_label", self.mode_combo.currentText())
         self.settings.setValue("cleanup_label", self.cleanup_combo.currentText())
         self.settings.setValue("threshold_method_label", self.threshold_method_combo.currentText())
+        self.settings.setValue("denoise_speed_label", self.speed_combo.currentText())
+        self.settings.setValue("clear_borders", self.borders_check.isChecked())
         self.settings.setValue("fit_preview", self.fit_check.isChecked())
         self.settings.sync()
 
@@ -566,6 +769,15 @@ class MainWindow(QMainWindow):
         if isinstance(value, bool):
             return value
         return str(value).lower() in {"1", "true", "yes", "on"}
+
+    def closeEvent(self, event):
+        # A QThread destroyed while still running crashes the process on exit.
+        # Ask each worker to stop and wait for it to finish before closing.
+        for worker in (self.worker, self.analysis_worker, self.preview_worker, self.markdown_worker):
+            if worker is not None and worker.isRunning():
+                worker.requestInterruption()
+                worker.wait()
+        super().closeEvent(event)
 
     def dragEnterEvent(self, event):
         if event.mimeData().hasUrls():

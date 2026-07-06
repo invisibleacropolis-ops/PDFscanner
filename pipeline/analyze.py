@@ -6,11 +6,61 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from config import CleanupLevel, PipelineConfig, ThresholdMethod
+from config import CleanupLevel, DenoiseSpeed, PipelineConfig, ProcessingMode, ThresholdMethod
 from pipeline.binarize import adaptive_binarize
+from pipeline.clean import apply_cleanup, apply_threshold
 from pipeline.quality import blur_score, contrast_score, edge_density_score, noise_estimate
 from pipeline.render import page_count, render_page
 from pipeline.preprocess import to_grayscale
+
+
+INK_RECALL_GATE = 0.85       # candidates must keep >= 85% of reference ink
+SPECKLE_SATURATION = 400.0   # tiny blobs per megapixel that maps to penalty 1.0
+SPECKLE_MAX_AREA = 6         # px^2: blobs this small count as speckle
+
+
+@dataclass(frozen=True)
+class BWScore:
+    ink_recall: float
+    cleanliness: float
+    speckle_penalty: float
+    passed_gate: bool
+    total: float
+
+
+def score_bw_cleanliness(binary: np.ndarray, reference_gray: np.ndarray) -> BWScore:
+    """Score a binarized page against the enhanced grayscale it came from.
+
+    Reference ink is a conservative Otsu split of the grayscale. The ink-recall
+    gate stops trivially-white or stroke-destroying outputs from winning.
+    """
+    _, ref = cv2.threshold(reference_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    ref_ink = ref == 0
+    ink_total = int(np.count_nonzero(ref_ink))
+    if ink_total == 0:
+        recall = 1.0  # blank reference: nothing to preserve
+    else:
+        recall = float(np.count_nonzero((binary == 0) & ref_ink)) / ink_total
+
+    bg_total = int(np.count_nonzero(~ref_ink))
+    if bg_total == 0:
+        cleanliness = 1.0
+    else:
+        cleanliness = float(np.count_nonzero((binary == 255) & ~ref_ink)) / bg_total
+
+    inverted = cv2.bitwise_not(binary)
+    n, _, stats, _ = cv2.connectedComponentsWithStats(inverted, connectivity=8)
+    tiny = int(np.count_nonzero(stats[1:, cv2.CC_STAT_AREA] < SPECKLE_MAX_AREA)) if n > 1 else 0
+    speckle_density = tiny / (binary.size / 1e6)
+    speckle_penalty = min(1.0, speckle_density / SPECKLE_SATURATION)
+
+    return BWScore(
+        ink_recall=recall,
+        cleanliness=cleanliness,
+        speckle_penalty=speckle_penalty,
+        passed_gate=recall >= INK_RECALL_GATE,
+        total=cleanliness - 0.5 * speckle_penalty,
+    )
 
 
 @dataclass(frozen=True)
@@ -158,6 +208,153 @@ def _recommend_from_metrics(metrics: dict[str, float]) -> tuple[PipelineConfig, 
         f"background unevenness {uneven:.1f}; recommended {cleanup.label} cleanup."
     )
     return config, cleanup, rationale
+
+
+TUNING_MAX_DIM = 1200
+FULL_RES_TARGET = 2560
+# Stage 1 (expensive, cached per page): (denoise_h, background_strength).
+# Strengths restricted to {0.45, 0.75} so the winner maps to Standard/Aggressive.
+ENHANCE_VARIANTS = ((8.0, 0.45), (12.0, 0.45), (16.0, 0.75), (20.0, 0.75))
+# Stage 2 (cheap, swept on the cached enhanced image).
+THRESHOLD_BLOCKS = (25, 35, 51)
+THRESHOLD_CS = (7, 10)
+DESPECKLE_SIZES_FULL = (0, 12, 24)   # px^2 at full 2560px resolution
+BORDER_OPTIONS = (False, True)
+
+
+def _downscale(image: np.ndarray, max_dim: int) -> np.ndarray:
+    h, w = image.shape[:2]
+    scale = max_dim / max(h, w)
+    if scale >= 1.0:
+        return image
+    return cv2.resize(image, (int(w * scale), int(h * scale)),
+                      interpolation=cv2.INTER_AREA)
+
+
+def _level_for_strength(background_strength: float) -> CleanupLevel:
+    return CleanupLevel.STANDARD if background_strength <= 0.45 else CleanupLevel.AGGRESSIVE
+
+
+def _candidate_config(denoise_h: float, background_strength: float,
+                      block: int = 25, c: int = 7,
+                      despeckle_size: int = 0,
+                      remove_borders: bool = False) -> PipelineConfig:
+    level = _level_for_strength(background_strength)
+    return PipelineConfig(
+        mode=ProcessingMode.BLACK_WHITE_TEXT,
+        denoise_h=denoise_h,
+        cleanup_level=level,
+        background_strength=background_strength,
+        morphology_strength=1 if level == CleanupLevel.STANDARD else 2,
+        threshold_block=block,
+        threshold_c=c,
+        threshold_method=ThresholdMethod.ADAPTIVE_GAUSSIAN,
+        despeckle_size=despeckle_size,
+        remove_borders=remove_borders,
+        denoise_speed=DenoiseSpeed.FAST,  # tuning always uses Fast for speed
+    )
+
+
+def autotune_black_white(
+    images: list[np.ndarray],
+    sampled_pages: list[int] | None = None,
+    progress_cb=None,
+    should_stop=None,
+) -> AnalysisRecommendation | None:
+    """Closed-loop parameter search for Black/White mode.
+
+    Tries every enhance variant x threshold/cleanup combo on downscaled sample
+    pages, scores the actual binary output, and recommends the best scorer.
+    Returns None if should_stop() fires; falls back to the metric heuristic if
+    no candidate preserves enough ink or no images were provided.
+    """
+    if not images:
+        return analyze_sample_images(images, sampled_pages=sampled_pages)
+
+    small = [_downscale(img, TUNING_MAX_DIM) for img in images]
+    # despeckle areas scale with resolution^2
+    area_scale = (TUNING_MAX_DIM / FULL_RES_TARGET) ** 2
+    combos = [
+        (block, c, size_full, borders)
+        for block in THRESHOLD_BLOCKS
+        for c in THRESHOLD_CS
+        for size_full in DESPECKLE_SIZES_FULL
+        for borders in BORDER_OPTIONS
+    ]
+    total_steps = len(ENHANCE_VARIANTS) * len(small)
+    step = 0
+    page_scores: dict[tuple, list[BWScore]] = {}
+
+    for denoise_h, bg in ENHANCE_VARIANTS:
+        enhance_cfg = _candidate_config(denoise_h, bg)
+        for img in small:
+            if should_stop is not None and should_stop():
+                return None
+            enhanced = to_grayscale(apply_cleanup(img, enhance_cfg))
+            for block, c, size_full, borders in combos:
+                size_tuning = int(round(size_full * area_scale)) if size_full else 0
+                cfg = _candidate_config(denoise_h, bg, block, c, size_tuning, borders)
+                binary = apply_threshold(enhanced, cfg)
+                key = (denoise_h, bg, block, c, size_full, borders)
+                page_scores.setdefault(key, []).append(
+                    score_bw_cleanliness(binary, enhanced)
+                )
+            step += 1
+            if progress_cb is not None:
+                progress_cb(step, total_steps)
+
+    def aggregate(scores: list[BWScore]) -> tuple[bool, float, float, float]:
+        passed = min(s.ink_recall for s in scores) >= INK_RECALL_GATE
+        return (
+            passed,
+            float(np.mean([s.total for s in scores])),
+            float(np.mean([s.cleanliness for s in scores])),
+            float(np.mean([s.ink_recall for s in scores])),
+        )
+
+    candidates = {k: aggregate(v) for k, v in page_scores.items()}
+    passing = {k: v for k, v in candidates.items() if v[0]}
+    if not passing:
+        return analyze_sample_images(images, sampled_pages=sampled_pages)
+
+    winner = max(passing, key=lambda k: passing[k][1])
+    denoise_h, bg, block, c, size_full, borders = winner
+    _, w_total, w_clean, w_recall = passing[winner]
+
+    baseline = analyze_sample_images(images, sampled_pages=sampled_pages)
+    base_cfg = baseline.recommended_config
+    level = _level_for_strength(bg)
+    config = PipelineConfig(
+        denoise_h=denoise_h,
+        clahe_clip=base_cfg.clahe_clip,          # not searched; heuristic value
+        sharpen_amount=base_cfg.sharpen_amount,  # not searched; heuristic value
+        threshold_block=block,
+        threshold_c=c,
+        cleanup_level=level,
+        threshold_method=ThresholdMethod.ADAPTIVE_GAUSSIAN,
+        background_strength=bg,
+        morphology_strength=1 if level == CleanupLevel.STANDARD else 2,
+        despeckle_size=size_full,
+        remove_borders=borders,
+    )
+    metrics = dict(baseline.metrics)
+    metrics.update({
+        "autotune_score": w_total,
+        "autotune_cleanliness": w_clean,
+        "autotune_ink_recall": w_recall,
+    })
+    rationale = (
+        f"Auto-tuned on {len(images)} page(s): tested "
+        f"{len(ENHANCE_VARIANTS) * len(combos)} configurations; best scored "
+        f"{w_clean * 100:.0f}/100 cleanliness with {w_recall * 100:.0f}% text preserved."
+    )
+    return AnalysisRecommendation(
+        recommended_config=config,
+        cleanup_level=level,
+        sampled_pages=sampled_pages or list(range(len(images))),
+        metrics=metrics,
+        rationale=rationale,
+    )
 
 
 def _seed_for_pdf(pdf_path: str, total_pages: int) -> int:

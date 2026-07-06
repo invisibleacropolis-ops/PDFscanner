@@ -5,10 +5,11 @@ from config import PipelineConfig
 def denoise(image: np.ndarray, config: PipelineConfig) -> np.ndarray:
     if config.denoise_h <= 0:
         return image
+    search = config.denoise_speed.search_window
     if image.ndim == 3:
         return cv2.fastNlMeansDenoisingColored(image, None, config.denoise_h,
-                                                config.denoise_h, 7, 21)
-    return cv2.fastNlMeansDenoising(image, None, config.denoise_h, 7, 21)
+                                                config.denoise_h, 7, search)
+    return cv2.fastNlMeansDenoising(image, None, config.denoise_h, 7, search)
 
 def apply_clahe(image: np.ndarray, config: PipelineConfig) -> np.ndarray:
     if image.ndim == 3:

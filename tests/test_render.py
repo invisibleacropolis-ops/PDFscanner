@@ -19,6 +19,20 @@ def test_upscale_preserves_aspect():
     h, w = result.shape
     assert abs(h / w - 800 / 600) < 0.01
 
+def test_to_bgr_normalizes_channel_counts():
+    from pipeline.render import _to_bgr
+
+    cases = [
+        np.zeros((4, 4), dtype=np.uint8),       # 2D grayscale
+        np.zeros((4, 4, 1), dtype=np.uint8),    # single channel
+        np.zeros((4, 4, 3), dtype=np.uint8),    # RGB
+        np.zeros((4, 4, 4), dtype=np.uint8),    # RGBA
+    ]
+    for arr in cases:
+        out = _to_bgr(arr)
+        assert out.ndim == 3 and out.shape[2] == 3
+
+
 def test_page_count():
     # Create a test PDF using PyMuPDF
     import fitz

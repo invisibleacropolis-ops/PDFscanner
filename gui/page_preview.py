@@ -97,7 +97,10 @@ class PagePreview(QWidget):
             return
         self._current_idx = row
         r = self._page_data[row]
-        self.before_viewer.set_image(r.original_image)
+        # Original images are no longer cached on the result (memory); a future
+        # wiring of this widget should re-render the source page for the
+        # before view. Show the processed result for now.
+        self.before_viewer.set_image(getattr(r, "original_image", None))
         self.after_viewer.set_image(r.final_image)
 
     def show_page(self, idx: int):

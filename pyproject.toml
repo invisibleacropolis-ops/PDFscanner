@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "PyMuPDF>=1.24.0",
+    "docling>=2.67.0",
     "opencv-python>=4.9.0",
     "scikit-image>=0.24.0",
     "PyQt6>=6.7.0",
