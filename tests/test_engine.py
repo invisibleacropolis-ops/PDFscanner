@@ -18,6 +18,18 @@ def test_engine_processes_image():
     assert result.clarity_report is not None
     assert result.page_type is not None
 
+def test_pipeline_result_only_retains_final_image():
+    # original_image / enhanced_image were dead weight retained for every page
+    # (gigabytes on long books). Only final_image is kept now.
+    from dataclasses import fields
+    from pipeline.engine import PipelineResult
+
+    names = {f.name for f in fields(PipelineResult)}
+    assert "final_image" in names
+    assert "original_image" not in names
+    assert "enhanced_image" not in names
+
+
 def test_black_white_mode_outputs_binary_image():
     engine = PipelineEngine(PipelineConfig.defaults(mode=ProcessingMode.BLACK_WHITE_TEXT))
     img = np.random.randint(0, 256, (300, 300, 3), dtype=np.uint8)

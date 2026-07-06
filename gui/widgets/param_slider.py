@@ -5,7 +5,7 @@ class ParamSlider(QWidget):
     value_changed = pyqtSignal(float)
 
     def __init__(self, name: str, minimum: float, maximum: float,
-                 default: float, step: float = 0.1):
+                 default: float, step: float = 0.1, tooltip: str = ""):
         super().__init__()
         self.name = name
         self._step = step
@@ -29,6 +29,12 @@ class ParamSlider(QWidget):
         self.reset_btn.setFixedWidth(30)
         self.reset_btn.clicked.connect(lambda: self.set_value(self._default))
         self.reset_btn.setToolTip(f"Reset to default ({self._default})")
+
+        if tooltip:
+            # Apply to the whole row so hovering the label, slider, or track shows it.
+            self.setToolTip(tooltip)
+            self.label.setToolTip(tooltip)
+            self.slider.setToolTip(tooltip)
 
         layout.addWidget(self.label)
         layout.addWidget(self.slider)

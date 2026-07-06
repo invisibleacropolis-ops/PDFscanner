@@ -25,9 +25,11 @@ def binarization_quality(image: np.ndarray) -> float:
     n_components, labels = cv2.connectedComponents(binary)
     if n_components <= 1:
         return 0.0
-    sizes = [np.sum(labels == i) for i in range(1, n_components)]
-    sizes = [s for s in sizes if s > 5]
-    if not sizes:
+    # One pass over the label image instead of one full scan per component:
+    # bincount[i] is the pixel count of component i (index 0 is background).
+    sizes = np.bincount(labels.ravel(), minlength=n_components)[1:]
+    sizes = sizes[sizes > 5]
+    if sizes.size == 0:
         return 0.0
     cv_val = float(np.std(sizes) / np.mean(sizes))
     return float(np.clip(100 - cv_val * 100, 0, 100))

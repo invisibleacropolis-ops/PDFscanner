@@ -14,8 +14,6 @@ def _result(page_ref: str) -> PipelineResult:
         page_ref=page_ref,
         page_type="digital",
         final_image=image,
-        original_image=image,
-        enhanced_image=image,
         clarity_report=ClarityReport(1, 1, 1, 1, 1, 1, "digital"),
     )
 
